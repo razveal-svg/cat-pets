@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+cats.log
+assets/3d-prev/
