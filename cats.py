@@ -22,8 +22,22 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-ROOT = Path(__file__).resolve().parent
-ASSETS = ROOT / "assets"
+def _resource_root() -> Path:
+    """Pictures live next to the script, or inside the packaged executable."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    return Path(__file__).resolve().parent
+
+
+def _runtime_root() -> Path:
+    """The log sits beside the executable, where it can be written."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+ROOT = _runtime_root()
+ASSETS = _resource_root() / "assets"
 LOG_PATH = ROOT / "cats.log"
 
 user32 = ctypes.windll.user32
@@ -65,6 +79,11 @@ WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 SW_SHOWNOACTIVATE = 4
 SWP_NOACTIVATE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0
 AC_SRC_ALPHA = 1
@@ -72,6 +91,7 @@ WH_KEYBOARD_LL = 13
 MF_STRING = 0x0000
 MF_GRAYED = 0x0001
 MF_CHECKED = 0x0008
+MF_POPUP = 0x0010
 MF_SEPARATOR = 0x0800
 TPM_RETURNCMD = 0x0100
 TPM_NONOTIFY = 0x0080
@@ -370,7 +390,10 @@ def align_frames(frames: list[Image.Image]) -> list[Image.Image]:
 
 def cut_bop_paw(frame: Image.Image) -> Image.Image | None:
     """The front paw from a left-facing walk frame, used as a swat."""
-    from scipy import ndimage
+    try:
+        from scipy import ndimage
+    except ImportError:
+        return None
 
     arr = np.array(frame)
     alpha = arr[:, :, 3]
@@ -451,6 +474,123 @@ def load_pose(files: list[str], height: int, step: bool = False) -> list[Image.I
     if step and len(frames) == 1:
         frames = [frames[0], step_variant(frames[0], 4), frames[0], step_variant(frames[0], -4)]
     return align_frames(frames)
+
+
+COSTUMES: dict[str, Image.Image] = {}
+COSTUME_NAMES = ("none", "halloween", "christmas")
+
+
+def load_costumes() -> None:
+    global COSTUMES
+    if COSTUMES:
+        return
+    folder = ASSETS / "costumes"
+    loaded: dict[str, Image.Image] = {}
+    for key in ("wing", "hat", "hat-bell", "bells"):
+        path = folder / f"{key}.png"
+        if path.exists():
+            loaded[key] = Image.open(path).convert("RGBA")
+    COSTUMES = loaded
+
+
+def _landmarks(image: Image.Image, name: str) -> tuple[int, int, int, int, int, int, int, int, tuple[int, int] | None] | None:
+    arr = np.asarray(image)
+    alpha = arr[:, :, 3]
+    ys, xs = np.where(alpha > 80)
+    if len(xs) == 0:
+        return None
+    left, top = int(xs.min()), int(ys.min())
+    width = max(1, int(xs.max()) - left + 1)
+    height = max(1, int(ys.max()) - top + 1)
+    side = (xs >= left) & (xs <= left + int(width * 0.42))
+    if not np.any(side):
+        side = np.ones(len(xs), dtype=bool)
+    ear_at = np.where(side)[0][np.argmin(ys[side])]
+    ear_x, ear_y = int(xs[ear_at]), int(ys[ear_at])
+    nose_at = int(np.argmin(xs))
+    nose_x, nose_y = int(xs[nose_at]), int(ys[nose_at])
+    red, green, blue = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    if name == "Lil Lil":
+        collar_mask = (alpha > 80) & (blue > 70) & (blue > red + 15) & (blue > green + 10)
+    elif name == "D":
+        collar_mask = (alpha > 80) & (green > 80) & (green > red + 25) & (green > blue + 20)
+    else:
+        collar_mask = None
+    collar = None
+    if collar_mask is not None and collar_mask.any():
+        cy, cx = np.where(collar_mask)
+        point = (int(np.median(cx)), int(np.median(cy)))
+        if point[0] < left + width * 0.5:
+            collar = point
+    return left, top, width, height, ear_x, ear_y, nose_x, nose_y, collar
+
+
+def _fit_piece(piece: Image.Image, height: int) -> Image.Image:
+    height = max(8, int(height))
+    scale = height / max(1, piece.height)
+    return piece.resize((max(1, int(piece.width * scale)), height), Image.Resampling.LANCZOS)
+
+
+def _stamp(base: Image.Image, piece: Image.Image, x: int, y: int) -> Image.Image:
+    x, y = int(x), int(y)
+    left = min(0, x)
+    top = min(0, y)
+    right = max(base.width, x + piece.width)
+    bottom = max(base.height, y + piece.height)
+    if left == 0 and top == 0 and right == base.width and bottom == base.height:
+        canvas = base.copy()
+    else:
+        canvas = Image.new("RGBA", (right - left, bottom - top), (0, 0, 0, 0))
+        canvas.alpha_composite(base, (-left, -top))
+    canvas.alpha_composite(piece, (x - left, y - top))
+    return canvas
+
+
+def dress_sprite(image: Image.Image, costume: str, name: str, pose: str) -> Image.Image:
+    if costume not in ("halloween", "christmas") or not COSTUMES:
+        return image
+    marks = _landmarks(image, name)
+    if marks is None:
+        return image
+    _left, _top, width, height, ear_x, ear_y, nose_x, nose_y, collar = marks
+    sleeping = pose == "sleep"
+    head_x = nose_x if sleeping else ear_x
+    head_y = nose_y if sleeping else ear_y
+    out = image
+    if costume == "halloween" and "wing" in COSTUMES and not sleeping:
+        wing = _fit_piece(COSTUMES["wing"], int(height * 0.34))
+        anchor_x = int(wing.width * 0.12)
+        anchor_y = int(wing.height * 0.86)
+        shoulder_x = head_x + int(width * 0.18)
+        shoulder_y = head_y + int(height * 0.22)
+        out = _stamp(out, wing, shoulder_x - anchor_x, shoulder_y - anchor_y)
+    elif costume == "christmas":
+        hat_key = "hat-bell" if name == "Deejay" else "hat"
+        if hat_key in COSTUMES:
+            hat = _fit_piece(COSTUMES[hat_key], int(height * (0.22 if sleeping else 0.20)))
+            if sleeping:
+                cuff = head_y + int(height * 0.04)
+                center_x = head_x + int(width * 0.16)
+            else:
+                # Ear tip is head_y. The cuff sits on the skull, over the base of the ears.
+                cuff = head_y + int(height * 0.20)
+                center_x = head_x + int(width * 0.06)
+            out = _stamp(out, hat, center_x - hat.width // 2, cuff - hat.height)
+        if name != "Deejay" and "bells" in COSTUMES:
+            bells = _fit_piece(COSTUMES["bells"], int(height * 0.09))
+            near_collar = (
+                collar is not None
+                and collar[1] > ear_y + height * 0.12
+                and abs(collar[0] - ear_x) < width * 0.30
+            )
+            if near_collar and collar is not None:
+                bell_x = collar[0] - bells.width // 4
+                bell_y = collar[1] + int(height * 0.04)
+            else:
+                bell_x = head_x + int(width * 0.08)
+                bell_y = head_y + int(height * 0.22)
+            out = _stamp(out, bells, bell_x, bell_y)
+    return out
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
@@ -627,6 +767,9 @@ class Cat:
     def current_sprite(self) -> Image.Image:
         frames = self.poses[self.pose]
         image = frames[self.frame % len(frames)]
+        costume = APP.costume if APP is not None else "none"
+        if costume != "none":
+            image = dress_sprite(image, costume, self.name, self.pose)
         if self.dir != self.native_dir:
             image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
         return image
@@ -1575,7 +1718,11 @@ class Cat:
         if changed:
             self.window.present(image, left, top)
         else:
-            user32.SetWindowPos(self.hwnd, -1, left, top, 0, 0, 0x0001 | SWP_NOACTIVATE)
+            menu_open = APP is not None and APP.menu_open
+            flags = SWP_NOSIZE | SWP_NOACTIVATE
+            if menu_open:
+                flags |= SWP_NOZORDER
+            user32.SetWindowPos(self.hwnd, 0 if menu_open else HWND_TOPMOST, left, top, 0, 0, flags)
 
     def visual_signature(self) -> tuple:
         now = time.monotonic()
@@ -1583,6 +1730,7 @@ class Cat:
         hearts = tuple((round(item["x"]), round(item["y"]), round(item["life"], 1)) for item in self.hearts)
         notes = tuple((round(item["y"]), round(item["life"], 1), item["text"]) for item in self.notes)
         return (
+            APP.costume if APP is not None else "none",
             self.pose,
             self.frame % max(1, len(self.poses[self.pose])),
             self.dir,
@@ -1668,6 +1816,13 @@ class App:
         self.prev_cursor = cursor_pos()
         self.cursor_speed = 0.0
         self.logged_ready = False
+        self.menu_open = False
+        self.costume = "none"
+        costume_path = ROOT / "costume.txt"
+        if costume_path.exists():
+            saved = costume_path.read_text(encoding="utf-8").strip().lower()
+            if saved in COSTUME_NAMES:
+                self.costume = saved
 
     def build(self, names: list[str] | None = None) -> None:
         needed = [
@@ -1679,6 +1834,7 @@ class App:
         if missing:
             user32.MessageBoxW(None, "Missing pictures:\n" + "\n".join(missing), "Cat Pets", 0)
             raise SystemExit(1)
+        load_costumes()
 
         lil_move = load_pose(["3d/lil-walk-a.png", "3d/lil-walk-b.png"], 250)
         lil_sit = load_pose(["3d/lil-sit.png"], 214)
@@ -1852,15 +2008,27 @@ class App:
             flags = MF_STRING | (MF_CHECKED if name in present else 0)
             user32.AppendMenuW(menu, flags, 3 + index, name)
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, "")
+        costumes = user32.CreatePopupMenu()
+        for cmd_id, (key, label) in enumerate((("none", "None"), ("halloween", "Halloween"), ("christmas", "Christmas")), start=10):
+            flags = MF_STRING | (MF_CHECKED if self.costume == key else 0)
+            user32.AppendMenuW(costumes, flags, cmd_id, label)
+        user32.AppendMenuW(menu, MF_POPUP, costumes, "Costume")
+        user32.AppendMenuW(menu, MF_SEPARATOR, 0, "")
         user32.AppendMenuW(menu, MF_STRING, 1, "Resume" if self.paused else "Pause")
         user32.AppendMenuW(menu, MF_STRING, 2, "Quit")
         pt = POINT()
         user32.GetCursorPos(ctypes.byref(pt))
+        self.menu_open = True
+        self._set_cats_topmost(False)
         user32.SetForegroundWindow(hwnd)
-        cmd = user32.TrackPopupMenu(
-            menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            pt.x, pt.y, 0, hwnd, None,
-        )
+        try:
+            cmd = user32.TrackPopupMenu(
+                menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pt.x, pt.y, 0, hwnd, None,
+            )
+        finally:
+            self.menu_open = False
+            self._set_cats_topmost(True)
         user32.PostMessageW(hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(menu)
         if cmd == 1:
@@ -1869,6 +2037,26 @@ class App:
             self.quit()
         elif cmd in (3, 4, 5):
             self.open_names([("Lil Lil", "D", "Deejay")[cmd - 3]])
+        elif cmd in (10, 11, 12):
+            self.set_costume(("none", "halloween", "christmas")[cmd - 10])
+
+    def _set_cats_topmost(self, topmost: bool) -> None:
+        place = HWND_TOPMOST if topmost else HWND_NOTOPMOST
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        for cat in self.cats:
+            if cat.hwnd:
+                user32.SetWindowPos(cat.hwnd, place, 0, 0, 0, 0, flags)
+
+    def set_costume(self, name: str) -> None:
+        if name not in COSTUME_NAMES or name == self.costume:
+            return
+        self.costume = name
+        try:
+            (ROOT / "costume.txt").write_text(name, encoding="utf-8")
+        except OSError:
+            log(f"could not save costume {name}")
+        for cat in self.cats:
+            cat.signature = None
 
     def quit(self) -> None:
         if self.tray_added:
@@ -1906,9 +2094,10 @@ class App:
                 cat.hover = (not cat.dragging) and math.hypot(mx - cat.x, my - cat.y) < 110
                 cat.update(dt, mx, my, self.energy, self.cursor_speed, self.cats, self.paused)
                 cat.redraw()
-            for cat in self.cats:
-                if cat.state == "bop" and cat.bop_role == "swing" and cat.tilt > 4 and cat.hwnd:
-                    user32.SetWindowPos(cat.hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | SWP_NOACTIVATE)
+            if not self.menu_open:
+                for cat in self.cats:
+                    if cat.state == "bop" and cat.bop_role == "swing" and cat.tilt > 4 and cat.hwnd:
+                        user32.SetWindowPos(cat.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
             if not self.logged_ready:
                 self.logged_ready = True
                 bits = ", ".join(f"{cat.name}@{int(cat.x)},{int(cat.y)}" for cat in self.cats)

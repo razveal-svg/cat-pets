@@ -1,4 +1,8 @@
 __pycache__/
 *.pyc
 cats.log
+small-cats.log
+costume.txt
 assets/3d-prev/
+build/
+dist/
