@@ -4,10 +4,9 @@ The full-size pets are a separate program and can stay open. Close these
 by right-clicking a small cat, or the tray icon labelled Small Cats.
 
 Click a cat to pat. Drag to pick one up and drop them on a window.
-Double-click to send one to sleep on the taskbar.
+Double-click, or choose Sleep from the right-click menu, to put them
+on the taskbar. They stay asleep until you click that cat or choose Wake.
 Hold the pointer still just above a window and a red dot appears.
-A yarn ball and a mug and a plant sit on the windows. Walking into those
-knocks them off.
 """
 
 from __future__ import annotations
@@ -275,32 +274,6 @@ def font(size: int) -> ImageFont.ImageFont:
     return ImageFont.truetype(r"C:\Windows\Fonts\segoeui.ttf", size)
 
 
-def draw_mug() -> Image.Image:
-    image = Image.new("RGBA", (36, 32), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((4, 8, 26, 30), 4, fill=(248, 248, 248, 255), outline=(170, 170, 170, 255))
-    draw.arc((20, 12, 34, 26), -70, 70, fill=(190, 190, 190, 255), width=2)
-    draw.ellipse((8, 8, 22, 14), fill=(122, 74, 42, 255))
-    return image
-
-
-def draw_plant() -> Image.Image:
-    image = Image.new("RGBA", (40, 46), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.polygon([(14, 26), (8, 44), (32, 44), (26, 26)], fill=(190, 118, 72, 255))
-    draw.ellipse((2, 14, 22, 34), fill=(62, 145, 72, 255))
-    draw.ellipse((16, 4, 38, 28), fill=(86, 168, 78, 255))
-    return image
-
-
-def draw_yarn() -> Image.Image:
-    image = Image.new("RGBA", (22, 22), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((1, 1, 20, 20), fill=(214, 86, 112, 255))
-    draw.arc((4, 4, 16, 16), 30, 320, fill=(255, 214, 220, 255), width=2)
-    return image
-
-
 def draw_laser() -> Image.Image:
     image = Image.new("RGBA", (18, 18), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
@@ -310,7 +283,7 @@ def draw_laser() -> Image.Image:
 
 
 def draw_notice() -> Image.Image:
-    text = "Small cats    click to pat    drag to move    double-click to nap    right-click to close"
+    text = "Small cats    double-click to sleep    click to wake    right-click for Sleep, Wake, or Close"
     face = font(15)
     width = int(face.getlength(text)) + 28
     image = Image.new("RGBA", (width, 36), (0, 0, 0, 0))
@@ -363,7 +336,7 @@ def load_cats() -> list[dict]:
 
 
 class Actor:
-    """A mug, plant, yarn ball, laser dot, or the note."""
+    """The laser dot, or the short note shown at startup."""
 
     def __init__(self, image: Image.Image):
         self.base = image
@@ -421,6 +394,12 @@ class SmallCat:
         self.goal: Ledge | None = None
         self.goal_x = 0.0
         self.napping = False
+        self.held = False
+        self.skip_double = False
+        self.lift = 0.0
+        self.friend: SmallCat | None = None
+        self.play_dir = -1
+        self.play_until = 0.0
         self.hop_from = (0.0, 0.0)
         self.hop_to = (0.0, 0.0)
         self.hop_t = 0.0
@@ -469,7 +448,7 @@ class SmallCat:
         image = self.picture()
         self.shown = image
         self.left = int(self.x - image.width / 2)
-        self.top = int(self.y - image.height)
+        self.top = int(self.y - image.height - self.lift)
         if self.window:
             self.window.present(image, self.left, self.top)
 
@@ -501,17 +480,14 @@ class Sample:
         self.tray = cats.NOTIFYICONDATAW()
         self.hidden = False
         self.notice = Actor(draw_notice())
-        self.mug = Actor(draw_mug())
-        self.plant = Actor(draw_plant())
-        self.yarn = Actor(draw_yarn())
         self.laser = Actor(draw_laser())
         self.notice_until = 0.0
         self.laser_until = 0.0
         self.laser_cat: SmallCat | None = None
         self.still_since = 0.0
         self.still_at = (0, 0)
-        self.yarn_until = 0.0
-        self.next_yarn = 0.0
+        self.menu_open = False
+        self.encounters: set[frozenset[str]] = set()
         self.scanned_at = 0.0
         self.status_at = 0.0
         self.started = time.time()
@@ -552,17 +528,6 @@ class Sample:
             cat.ledge = fresh
             if cat.goal is not None:
                 cat.goal = by_key.get(cat.goal.key)
-        for prop in (self.mug, self.plant):
-            if prop.falling or not prop.alive or prop.ledge is None:
-                continue
-            fresh = by_key.get(prop.ledge.key)
-            if fresh is None:
-                prop.alive = False
-                prop.respawn_at = time.time() + 2
-                continue
-            prop.ledge = fresh
-            prop.x = fresh.clamp(prop.x, 16)
-            prop.y = fresh.y
 
     def taskbar(self) -> Ledge | None:
         bars = [ledge for ledge in self.ledges if ledge.kind == "taskbar"]
@@ -671,9 +636,10 @@ class Sample:
         cat.state = "sleep"
         cat.pose = "sleep"
         cat.frame = 0
+        cat.held = True
         cat.napping = False
         cat.goal = None
-        cat.until = time.time() + random.uniform(8, 14)
+        cat.until = 0
 
     def land(self, cat: SmallCat, x: float, y: float) -> None:
         chosen = None
@@ -694,35 +660,64 @@ class Sample:
             return
         cat.x = chosen.clamp(x, 12)
         cat.y = chosen.y
-        if chosen.kind == "taskbar":
+        if chosen.kind == "taskbar" and (cat.held or cat.napping):
             self.start_sleep(cat)
             return
         self.sit(cat, random.uniform(0.4, 1.1))
 
+    def reach(self, cat: SmallCat) -> float:
+        image = cat.shown
+        if image is None:
+            return 36
+        return max(26, image.width * 0.28)
+
+    def begin_play(self, cat: SmallCat, other: SmallCat) -> None:
+        now = time.time()
+        for one, mate in ((cat, other), (other, cat)):
+            one.play_dir = one.dir
+            one.friend = mate
+            one.state = "play"
+            one.pose = "idle"
+            one.frame = 0
+            one.lift = 0
+            one.until = now + 2.6
+            one.dir = 1 if mate.x > one.x else -1
+
     def separate(self) -> None:
+        now = time.time()
+        touching: set[frozenset[str]] = set()
         for i, cat in enumerate(self.cats):
-            if cat.state not in ("walk", "sit") or cat.ledge is None:
+            if cat.ledge is None or cat.state in ("drag", "hop", "sleep"):
                 continue
             for other in self.cats[i + 1:]:
-                if other.ledge is None or other.ledge.key != cat.ledge.key or other.state not in ("walk", "sit"):
+                if other.ledge is None or other.ledge.key != cat.ledge.key:
                     continue
-                gap = other.x - cat.x
-                if abs(gap) > 52:
+                if other.state in ("drag", "hop", "sleep"):
                     continue
-                push = (52 - abs(gap)) * 0.5
-                if gap >= 0:
-                    cat.x -= push
-                    other.x += push
-                else:
-                    cat.x += push
-                    other.x -= push
-                cat.x = cat.ledge.clamp(cat.x, 8)
-                other.x = other.ledge.clamp(other.x, 8)
-                if cat.state == "walk" and other.state == "walk" and cat.dir != other.dir and abs(gap) < 30:
-                    if cat.goal is None:
-                        cat.dir *= -1
-                    if other.goal is None:
-                        other.dir *= -1
+                gap = abs(other.x - cat.x)
+                reach = self.reach(cat) + self.reach(other)
+                if gap > reach:
+                    continue
+                key = frozenset((cat.name, other.name))
+                touching.add(key)
+                if not self.menu_open:
+                    front = cat if cat.x >= other.x else other
+                    user32.SetWindowPos(
+                        front.hwnd, cats.HWND_TOPMOST, 0, 0, 0, 0,
+                        cats.SWP_NOMOVE | cats.SWP_NOSIZE | cats.SWP_NOACTIVATE,
+                    )
+                if key in self.encounters:
+                    continue
+                self.encounters.add(key)
+                if cat.napping or other.napping or cat.held or other.held:
+                    continue
+                if cat.state == "play" or other.state == "play":
+                    continue
+                if now < cat.play_until or now < other.play_until:
+                    continue
+                if random.random() < 0.55:
+                    self.begin_play(cat, other)
+        self.encounters &= touching
 
     def tick_cat(self, cat: SmallCat, dt: float, now: float) -> None:
         if cat.state == "drag":
@@ -755,21 +750,21 @@ class Sample:
                 cat.state = "walk"
             return
         if cat.state == "sleep":
-            if now >= cat.until:
-                bar = cat.ledge or self.taskbar()
-                if bar is not None:
-                    cat.y = bar.y
-                    cat.ledge = bar
-                windows = self.windows()
-                if windows:
-                    dest = min(windows, key=lambda ledge: abs(ledge.y - cat.y))
-                    cat.goal = dest
-                    cat.goal_x = dest.clamp((dest.x1 + dest.x2) / 2, 16)
-                    cat.napping = False
-                    cat.state = "walk"
-                    cat.pose = "move"
-                else:
-                    cat.until = now + 4
+            return
+        if cat.state == "play":
+            mate = cat.friend
+            cat.pose = "idle"
+            if mate is not None:
+                cat.dir = 1 if mate.x > cat.x else -1
+            cat.lift = abs(math.sin(now * 7)) * 7
+            if now < cat.until and mate is not None and mate.state == "play":
+                return
+            cat.lift = 0
+            cat.friend = None
+            cat.state = "walk"
+            cat.pose = "move"
+            cat.dir = cat.play_dir
+            cat.play_until = now + random.uniform(12, 20)
             return
         if cat.state == "sit":
             cat.pose = "idle"
@@ -780,12 +775,8 @@ class Sample:
             if cat.then == "flip":
                 cat.dir *= -1
             cat.then = ""
-        if self.yarn.alive and cat.ledge is not None and self.yarn.ledge is not None and cat.ledge.key == self.yarn.ledge.key:
-            if self.walk_toward(cat, self.yarn.x, dt):
-                self.yarn.alive = False
-                self.yarn_until = 0
-                self.next_yarn = now + 14
-                self.sit(cat, 1.2)
+        if cat.napping and cat.goal is None:
+            self.sleep_cat(cat, self.cats.index(cat), len(self.cats))
             return
         if cat.goal is not None:
             if self.pursue(cat):
@@ -824,15 +815,8 @@ class Sample:
             cat.dir = -1 if sx < cat.x else 1
 
     def pick_goal(self, cat: SmallCat) -> None:
-        roll = random.random()
-        bar = self.taskbar()
         windows = self.windows()
-        if bar is not None and roll < 0.08:
-            cat.napping = True
-            cat.goal = bar
-            cat.goal_x = random.uniform(bar.x1 + 40, max(bar.x1 + 41, bar.x2 - 40))
-            return
-        if windows and roll < 0.08 + cat.hoppy:
+        if windows and random.random() < cat.hoppy:
             dest = random.choice(windows)
             if cat.ledge is not None and dest.key == cat.ledge.key and len(windows) > 1:
                 dest = random.choice([ledge for ledge in windows if ledge.key != cat.ledge.key])
@@ -858,84 +842,52 @@ class Sample:
         cat.goal = dest
         cat.goal_x = dest.clamp(cat.x, 16)
 
-    def knockables(self, dt: float, now: float) -> None:
-        bottom = virtual_screen()[3]
-        for prop in (self.mug, self.plant):
-            if prop.falling:
-                prop.vy += 980 * dt
-                prop.x += prop.vx * dt
-                prop.y += prop.vy * dt
-                prop.spin += 160 * dt
-                spun = prop.base.rotate(prop.spin, expand=True, resample=Image.Resampling.BICUBIC)
-                prop.place(prop.x, prop.y, spun)
-                if prop.y > bottom + 30:
-                    prop.falling = False
-                    prop.alive = False
-                    prop.show(False)
-                    prop.respawn_at = now + 12
-                continue
-            if not prop.alive and now >= prop.respawn_at:
-                self.seat_prop(prop)
-            if not prop.alive:
-                continue
-            for cat in self.cats:
-                if cat.state != "walk" or cat.ledge is None or prop.ledge is None:
-                    continue
-                if cat.ledge.key == prop.ledge.key and abs(cat.x - prop.x) < 28 and abs(cat.y - prop.y) < 30:
-                    prop.falling = True
-                    prop.vx = 70 if cat.dir > 0 else -70
-                    prop.vy = -80
-                    prop.ledge = None
-                    break
+    def sleep_cat(self, cat: SmallCat, index: int, count: int) -> None:
+        bar = self.taskbar()
+        if bar is None:
+            return
+        cat.held = True
+        cat.napping = True
+        cat.goal = bar
+        span = max(1, bar.x2 - bar.x1)
+        cat.goal_x = bar.clamp(bar.x1 + span * (index + 1) / (count + 1), 24)
+        self.laser_cat = None
+        if cat.state in ("sit", "pet", "sleep", "play"):
+            cat.state = "walk"
+            cat.pose = "move"
+            cat.lift = 0
+            cat.friend = None
+        if cat.ledge is not None and cat.ledge.kind == "taskbar" and abs(cat.x - cat.goal_x) < 10:
+            self.start_sleep(cat)
 
-    def seat_prop(self, prop: Actor) -> None:
-        windows = sorted(self.windows(), key=lambda ledge: ledge.x2 - ledge.x1, reverse=True)
-        if not windows:
-            prop.alive = False
-            prop.show(False)
-            return
-        used = {other.ledge.key for other in (self.mug, self.plant) if other is not prop and other.alive and other.ledge}
-        ledge = next((item for item in windows if item.key not in used), windows[0])
-        prop.ledge = ledge
-        prop.alive = True
-        prop.falling = False
-        prop.spin = 0
-        slot = 0.78 if prop is self.mug else 0.28
-        prop.x = ledge.x1 + (ledge.x2 - ledge.x1) * slot
-        prop.y = ledge.y
-        prop.image = prop.base
-        prop.show(True)
-        prop.place(prop.x, prop.y, prop.base)
+    def sleep_all(self) -> None:
+        for index, cat in enumerate(self.cats):
+            self.sleep_cat(cat, index, len(self.cats))
 
-    def tick_yarn(self, dt: float, now: float) -> None:
-        if not self.yarn.alive:
-            if now >= self.next_yarn:
-                windows = self.windows()
-                if not windows:
-                    self.next_yarn = now + 6
-                    return
-                ledge = random.choice(windows)
-                self.yarn.ledge = ledge
-                self.yarn.x = ledge.clamp(random.uniform(ledge.x1, ledge.x2), 20)
-                self.yarn.y = ledge.y
-                self.yarn.vx = random.choice((-18, 18))
-                self.yarn.alive = True
-                self.yarn_until = now + 12
-                self.yarn.show(True)
+    def wake(self, cat: SmallCat) -> None:
+        cat.held = False
+        cat.napping = False
+        cat.goal = None
+        bar = cat.ledge if cat.ledge is not None and cat.ledge.kind == "taskbar" else self.taskbar()
+        if bar is not None:
+            cat.ledge = bar
+            cat.y = bar.y
+            cat.x = bar.clamp(cat.x, 20)
+        windows = self.windows()
+        if windows:
+            dest = min(windows, key=lambda ledge: abs(ledge.y - cat.y) + abs((ledge.x1 + ledge.x2) / 2 - cat.x))
+            cat.goal = dest
+            cat.goal_x = dest.clamp(cat.x, 16)
+            cat.state = "walk"
+            cat.pose = "move"
             return
-        ledge = self.resolve(self.yarn.ledge)
-        if ledge is None or now >= self.yarn_until:
-            self.yarn.alive = False
-            self.yarn.show(False)
-            self.next_yarn = now + 10
-            return
-        self.yarn.ledge = ledge
-        self.yarn.x += self.yarn.vx * dt
-        if self.yarn.x < ledge.x1 + 16 or self.yarn.x > ledge.x2 - 16:
-            self.yarn.vx *= -1
-            self.yarn.x = ledge.clamp(self.yarn.x, 16)
-        self.yarn.y = ledge.y
-        self.yarn.place(self.yarn.x, self.yarn.y)
+        cat.state = "sit"
+        cat.pose = "idle"
+
+    def wake_all(self) -> None:
+        for cat in self.cats:
+            if cat.held or cat.napping or cat.state == "sleep":
+                self.wake(cat)
 
     def tick_laser(self, now: float) -> None:
         sx, sy = cats.cursor_pos()
@@ -959,14 +911,13 @@ class Sample:
             if self.laser_cat is None or self.laser_cat.goal is None:
                 reachable = [
                     cat for cat in self.cats
-                    if cat.state not in ("drag", "sleep", "pet")
+                    if not cat.held and not cat.napping and cat.state not in ("drag", "sleep", "pet")
                 ]
                 if reachable:
                     self.laser_cat = min(reachable, key=lambda cat: abs(cat.x - sx) + abs(cat.y - near.y))
                     self.laser_cat.goal = near
                     self.laser_cat.goal_x = sx
-                    self.laser_cat.napping = False
-                    if self.laser_cat.state in ("sit", "sleep"):
+                    if self.laser_cat.state == "sit":
                         self.laser_cat.state = "walk"
         if now >= self.laser_until and self.laser.alive:
             self.laser.alive = False
@@ -987,7 +938,7 @@ class Sample:
             if solid != cat.solid:
                 set_click_through(cat.hwnd, not solid)
                 cat.solid = solid
-            if cat is hit and cat.state != "drag":
+            if cat is hit and cat.state != "drag" and not self.menu_open:
                 user32.SetWindowPos(cat.hwnd, cats.HWND_TOPMOST, 0, 0, 0, 0, cats.SWP_NOMOVE | cats.SWP_NOSIZE | cats.SWP_NOACTIVATE)
 
     def tick(self) -> None:
@@ -1000,7 +951,7 @@ class Sample:
             self.hidden = hiding
             for cat in self.cats:
                 user32.ShowWindow(cat.hwnd, SW_HIDE if hiding else cats.SW_SHOWNOACTIVATE)
-            for actor in (self.mug, self.plant, self.yarn, self.laser, self.notice):
+            for actor in (self.laser, self.notice):
                 actor.show(False if hiding or not actor.alive else True)
             log("hide" if hiding else "show")
         if hiding:
@@ -1009,12 +960,7 @@ class Sample:
         for cat in self.cats:
             self.tick_cat(cat, dt, now)
         self.separate()
-        self.knockables(dt, now)
-        self.tick_yarn(dt, now)
         self.tick_laser(now)
-        for prop in (self.mug, self.plant):
-            if prop.alive and not prop.falling:
-                prop.place(prop.x, prop.y, prop.base)
         for cat in self.cats:
             cat.present()
         self.hover()
@@ -1043,6 +989,9 @@ class Sample:
             cat.state = "drag"
             cat.goal = None
             cat.napping = False
+            cat.held = False
+            cat.lift = 0
+            cat.friend = None
 
     def on_up(self, cat: SmallCat) -> None:
         user32.ReleaseCapture()
@@ -1050,6 +999,10 @@ class Sample:
             self.land(cat, cat.x, cat.y)
             return
         if not cat.press_moved:
+            if cat.held or cat.napping or cat.state == "sleep":
+                cat.skip_double = True
+                self.wake(cat)
+                return
             cat.state = "pet"
             cat.pose = "idle"
             cat.goal = None
@@ -1057,15 +1010,10 @@ class Sample:
             cat.hearts_until = cat.until
 
     def on_double(self, cat: SmallCat) -> None:
-        bar = self.taskbar()
-        if bar is None:
+        if cat.skip_double:
+            cat.skip_double = False
             return
-        cat.napping = True
-        cat.goal = bar
-        cat.goal_x = bar.clamp(cat.x, 30)
-        cat.state = "walk"
-        cat.pose = "move"
-        cat.until = 0
+        self.sleep_cat(cat, self.cats.index(cat), len(self.cats))
 
     def place_cats(self) -> None:
         windows = self.windows()
@@ -1105,14 +1053,11 @@ class Sample:
             cat = SmallCat(spec)
             cat.mount(self)
             self.cats.append(cat)
-        for actor in (self.notice, self.mug, self.plant, self.yarn, self.laser):
+        for actor in (self.notice, self.laser):
             actor.mount(self, True)
             actor.show(False)
         self.refresh_ledges()
         self.place_cats()
-        self.seat_prop(self.mug)
-        self.seat_prop(self.plant)
-        self.next_yarn = time.time() + 8
         work = cats.work_area_at(*cats.cursor_pos())
         self.notice.alive = True
         self.notice_until = time.time() + 9
@@ -1135,6 +1080,40 @@ class Sample:
         self.tray.hIcon = icon
         self.tray.szTip = "Small Cats"
         self.tray_added = bool(shell32.Shell_NotifyIconW(cats.NIM_ADD, ctypes.byref(self.tray)))
+
+    def _set_topmost(self, top: bool) -> None:
+        place = cats.HWND_TOPMOST if top else cats.HWND_NOTOPMOST
+        flags = cats.SWP_NOMOVE | cats.SWP_NOSIZE | cats.SWP_NOACTIVATE
+        for cat in self.cats:
+            user32.SetWindowPos(cat.hwnd, place, 0, 0, 0, 0, flags)
+
+    def menu(self, hwnd: int) -> None:
+        menu = user32.CreatePopupMenu()
+        user32.AppendMenuW(menu, cats.MF_STRING, 1, "Sleep")
+        user32.AppendMenuW(menu, cats.MF_STRING, 2, "Wake")
+        user32.AppendMenuW(menu, cats.MF_SEPARATOR, 0, "")
+        user32.AppendMenuW(menu, cats.MF_STRING, 3, "Close")
+        point = cats.POINT()
+        user32.GetCursorPos(ctypes.byref(point))
+        self.menu_open = True
+        self._set_topmost(False)
+        user32.SetForegroundWindow(hwnd)
+        try:
+            cmd = user32.TrackPopupMenu(
+                menu,
+                cats.TPM_RETURNCMD | cats.TPM_NONOTIFY | cats.TPM_RIGHTBUTTON,
+                point.x, point.y, 0, hwnd, None,
+            )
+        finally:
+            user32.DestroyMenu(menu)
+            self._set_topmost(True)
+            self.menu_open = False
+        if cmd == 1:
+            self.sleep_all()
+        elif cmd == 2:
+            self.wake_all()
+        elif cmd == 3:
+            self.close()
 
     def close(self) -> None:
         if self.tray_added:
@@ -1169,10 +1148,10 @@ def wndproc(hwnd, msg, wparam, lparam):
         app.on_double(cat)
         return 0
     if cat is not None and msg == WM_RBUTTONUP:
-        app.close()
+        app.menu(hwnd)
         return 0
     if msg == WM_TRAY and lparam in (WM_RBUTTONUP, cats.WM_LBUTTONUP):
-        app.close()
+        app.menu(hwnd)
         return 0
     if msg == WM_DESTROY and int(hwnd) == int(app.controller):
         user32.PostQuitMessage(0)
@@ -1192,7 +1171,7 @@ def main() -> None:
     global APP
     LOG_PATH.write_text("", encoding="utf-8")
     if already_running():
-        user32.MessageBoxW(None, "Small Cats is already running.\nRight-click a small cat, or its tray icon, to close it.", "Small Cats", 0)
+        user32.MessageBoxW(None, "Small Cats is already running.\nRight-click a small cat, or its tray icon, and choose Close.", "Small Cats", 0)
         return
     bind_extra()
     APP = Sample()

@@ -50,9 +50,9 @@ The same three cats come in two sizes. Both can be open at the same time.
 
 **Big cats** walk anywhere on the screen, play with each other, and notice when you type. This is `cats.py`.
 
-**Small cats** are about a third of that height. They walk the top edge of the windows you have open, hop across when another window is close, and nap on the taskbar. A mug and a plant sit on the windows, and walking into one knocks it off. Hold the pointer still just above a window and a red dot appears for one of them to chase. A window that already touches the top of the screen is left alone, because a cat this tall would sit off the screen. This is `small_cats.py`.
+**Small cats** are about a third of that height. They walk the top edge of the windows you have open, and hop across when another window is close. When two meet on the same edge they can walk past each other, and sometimes they stop and play. Hold the pointer still just above a window and a red dot appears for one of them to chase. A window that already touches the top of the screen is left alone, because a cat this tall would sit off the screen. This is `small_cats.py`.
 
-Click a small cat to pat them. Drag to pick one up. Double-click to send one to sleep. Right-click a small cat, or the tray icon labelled Small Cats, to close that program. The big cats stay up.
+Click a small cat to pat them. Drag to pick one up. Double-click one cat, or choose **Sleep** from the right-click menu, to put them on the taskbar. They stay asleep until you click that cat or choose **Wake**. The same menu has **Close**. The big cats stay up.
 
 ## Getting started
 
